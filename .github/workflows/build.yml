@@ -1,4 +1,5 @@
-name: Build Smart Utility Box from uploaded ZIP
+
+name: Build Smart Utility Box APK
 
 on:
   workflow_dispatch:
@@ -6,6 +7,7 @@ on:
     paths:
       - "*.zip"
       - "**/*.zip"
+      - ".github/workflows/build.yml"
 
 permissions:
   contents: read
@@ -14,98 +16,83 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find uploaded project ZIP
-        id: archive
+      - name: Find and extract project ZIP
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="$(find . -type f -name '*.zip' -not -path './.git/*' | head -n 1)"
+
+          ZIP_FILE=$(find . -type f -name "*.zip" -not -path "./.git/*" | head -n 1)
+
           if [ -z "$ZIP_FILE" ]; then
-            echo "No project ZIP found. Upload the ZIP to the repository root."
+            echo "No ZIP file found in the repository."
             exit 1
           fi
-          echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
-          echo "Using: $ZIP_FILE"
 
-      - name: Extract project and locate pubspec.yaml
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/smart-utility-box"
-          unzip -q "${{ steps.archive.outputs.zip_file }}" -d "$RUNNER_TEMP/smart-utility-box"
-          PROJECT_DIR="$(find "$RUNNER_TEMP/smart-utility-box" -type f -name pubspec.yaml -printf '%h\n' | head -n 1)"
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "Could not find pubspec.yaml inside the ZIP."
+          echo "Using ZIP: $ZIP_FILE"
+
+          mkdir -p "$RUNNER_TEMP/extracted"
+          unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/extracted"
+
+          PUBSPEC=$(find "$RUNNER_TEMP/extracted" -type f -name pubspec.yaml | head -n 1)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "Could not find pubspec.yaml."
+            echo "ZIP contents:"
+            find "$RUNNER_TEMP/extracted" -maxdepth 5 -type f | head -n 100
             exit 1
           fi
+
+          PROJECT_DIR=$(dirname "$PUBSPEC")
+          echo "Project directory: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Flutter project found at: $PROJECT_DIR"
 
-      - name: Set up Java 17
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.50.4"
           channel: stable
-          cache: true
 
-      - name: Generate Android project files if required
-        shell: bash
+      - name: Prepare Android project
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          set -euo pipefail
-          cd "$PROJECT_DIR"
+          if [ ! -f android/gradlew ]; then
+            flutter create --platforms=android .
+          fi
+
           if [ -f tool/configure_android_project.py ]; then
             python3 tool/configure_android_project.py
-          elif [ ! -f android/gradlew ]; then
-            flutter create --platforms=android --org com.smartutilitybox .
           fi
-          test -f android/gradlew
 
-      - name: Install dependencies
-        run: |
-          cd "$PROJECT_DIR"
-          flutter pub get
+      - name: Get dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter pub get
 
-      - name: Analyze Dart code
-        run: |
-          cd "$PROJECT_DIR"
-          flutter analyze
+      - name: Analyze
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter analyze
 
-      - name: Run automated tests
-        run: |
-          cd "$PROJECT_DIR"
-          flutter test
+      - name: Run tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter test
 
       - name: Build debug APK
-        run: |
-          cd "$PROJECT_DIR"
-          flutter build apk --debug
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --debug
 
-      - name: Upload debug APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: smart-utility-box-debug-apk
           path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-debug.apk
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload build diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smart-utility-box-build-diagnostics
-          path: |
-            ${{ env.PROJECT_DIR }}/pubspec.lock
-            ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/
-          if-no-files-found: ignore
-          retention-days: 14
