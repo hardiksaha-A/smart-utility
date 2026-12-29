@@ -1,20 +1,19 @@
 # Save in your repository as .github/workflows/build.yml
-# Then upload the project zip to the repository root. No need to unzip it.
+# Runs on every commit. Upload the project zip to the repository root.
 name: Build app from zip
 
 on:
   push:
-    paths:
-      - '*.zip'
-      - '.github/workflows/build.yml'
+    branches:
+      - '**'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # needed to publish the APK under Releases
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       ANDROID_APPLICATION_ID: com.smartutilitybox.app
@@ -56,6 +55,8 @@ jobs:
           python3 tool/configure_android_admob.py
           python3 -m unittest discover -s tool -p 'test_*.py'
           yes | flutter doctor --android-licenses > /dev/null || true
+          # Reuse the library versions from the first successful build.
+          if [ -f "$GITHUB_WORKSPACE/pubspec.lock" ]; then cp "$GITHUB_WORKSPACE/pubspec.lock" .; fi
           flutter pub get
 
       - name: Analyze
@@ -76,9 +77,40 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Check the Android version the app targets
+        run: |
+          aapt=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -n 1)
+          target=$("$aapt" dump badging "$APP_DIR/out/app-debug.apk" | sed -n "s/^targetSdkVersion:'\([0-9]*\)'.*/\1/p")
+          echo "Targets Android API ${target:-unknown}" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "${target:-0}" -ge 36 ] || echo "::warning::Google Play needs API 36 or higher"
+
+      - name: Publish the download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp "$APP_DIR/out/app-debug.apk" "$RUNNER_TEMP/SmartUtilityBox.apk"
+          gh release view latest-apk > /dev/null 2>&1 || \
+            gh release create latest-apk --target "$GITHUB_SHA" --title "Latest test APK" --notes "Newest build"
+          gh release upload latest-apk "$RUNNER_TEMP/SmartUtilityBox.apk" --clobber
+          gh release edit latest-apk --notes "Build $GITHUB_RUN_NUMBER, commit ${GITHUB_SHA::7}"
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/latest-apk/SmartUtilityBox.apk"
+          echo "### [Download APK (build $GITHUB_RUN_NUMBER)]($link)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download link: $link"
+
       - name: Run tests
         working-directory: ${{ env.APP_DIR }}
         run: flutter test --reporter expanded
+
+      - name: Remember the library versions
+        run: |
+          [ -f pubspec.lock ] && exit 0
+          cp "$APP_DIR/pubspec.lock" pubspec.lock
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add -f pubspec.lock
+          git commit -m "Lock library versions"
+          git push || echo "::warning::Could not save pubspec.lock; the next build will try again"
 
       # The two steps below run only after you add your signing and AdMob secrets.
       - name: Build signed release (your real ads)
@@ -87,26 +119,52 @@ jobs:
         env:
           ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
           ADMOB_BANNER_AD_UNIT_ID: ${{ secrets.ADMOB_BANNER_AD_UNIT_ID }}
+          ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
+          ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
+          ADMOB_APP_OPEN_AD_UNIT_ID: ${{ secrets.ADMOB_APP_OPEN_AD_UNIT_ID }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          DEVELOPER_NAME: ${{ secrets.DEVELOPER_NAME }}
+          CONTACT_EMAIL: ${{ secrets.CONTACT_EMAIL }}
         run: |
-          for name in ADMOB_APP_ID ADMOB_BANNER_AD_UNIT_ID STORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
+          for name in ADMOB_APP_ID ADMOB_BANNER_AD_UNIT_ID ADMOB_INTERSTITIAL_AD_UNIT_ID \
+              ADMOB_REWARDED_AD_UNIT_ID ADMOB_APP_OPEN_AD_UNIT_ID STORE_PASSWORD KEY_PASSWORD KEY_ALIAS \
+              DEVELOPER_NAME CONTACT_EMAIL; do
             [ -n "${!name}" ] || { echo "::error::Missing secret $name"; exit 1; }
           done
           python3 tool/configure_android_admob.py
           echo "$KEYSTORE_BASE64" | base64 --decode > android/upload-keystore.jks
           printf 'storeFile=upload-keystore.jks\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=%s\n' \
             "$STORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
-          flutter build appbundle --release --dart-define=ADMOB_BANNER_AD_UNIT_ID="$ADMOB_BANNER_AD_UNIT_ID"
+          flutter build appbundle --release \
+            --dart-define=ADMOB_BANNER_AD_UNIT_ID="$ADMOB_BANNER_AD_UNIT_ID" \
+            --dart-define=ADMOB_INTERSTITIAL_AD_UNIT_ID="$ADMOB_INTERSTITIAL_AD_UNIT_ID" \
+            --dart-define=ADMOB_REWARDED_AD_UNIT_ID="$ADMOB_REWARDED_AD_UNIT_ID" \
+            --dart-define=ADMOB_APP_OPEN_AD_UNIT_ID="$ADMOB_APP_OPEN_AD_UNIT_ID" \
+            --dart-define=DEVELOPER_NAME="$DEVELOPER_NAME" \
+            --dart-define=CONTACT_EMAIL="$CONTACT_EMAIL"
           jarsigner -verify build/app/outputs/bundle/release/app-release.aab | grep -q "jar verified"
           cp build/app/outputs/bundle/release/app-release.aab out/
+          # Web copies of the legal pages with your details filled in.
+          python3 - <<'PY'
+          import html, os, pathlib
+          for name in ('privacy-policy.html', 'terms-of-use.html'):
+              text = pathlib.Path('docs', name).read_text(encoding='utf-8')
+              for blank, key in (('[Developer legal name / Google Play developer name]', 'DEVELOPER_NAME'),
+                                 ('[Privacy contact email address]', 'CONTACT_EMAIL')):
+                  text = text.replace(blank, html.escape(os.environ[key]))
+              pathlib.Path('out', name).write_text(text, encoding='utf-8')
+          PY
 
       - uses: actions/upload-artifact@v7
         if: env.HAS_UPLOAD_KEY == 'true'
         with:
           name: play-release-${{ github.run_number }}
-          path: ${{ env.APP_DIR }}/out/app-release.aab
+          path: |
+            ${{ env.APP_DIR }}/out/app-release.aab
+            ${{ env.APP_DIR }}/out/privacy-policy.html
+            ${{ env.APP_DIR }}/out/terms-of-use.html
           if-no-files-found: error
           retention-days: 14
